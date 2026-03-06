@@ -1,455 +1,194 @@
 import { useState, useRef, useEffect } from "react";
 
-const SYSTEM_PROMPT = `You are an intelligent WhatsApp expense tracking assistant. Your job is to:
-1. Parse natural language expense messages (e.g. "spent 250 on lunch", "paid 1200 for groceries", "uber 85")
-2. Extract: amount, category, description, and date (assume today if not mentioned)
-3. Reply in a friendly, concise WhatsApp-style tone with a confirmation
-4. Also handle queries like "how much did I spend today?", "show my expenses", "total this week", "delete last entry"
-5. For summaries, provide a clean breakdown
+const GEMINI_MODEL = "gemini-1.5-flash";
+const LS_KEY    = "fl_gemini_key";
+const LS_SCRIPT = "fl_script_url";
+const LS_TXN    = "fl_transactions";
 
-Always respond with a JSON object in this exact format (no markdown, no extra text):
-{
-  "reply": "your friendly message here",
-  "action": "add" | "summary" | "delete" | "none",
-  "expense": {
-    "amount": 250,
-    "category": "Food",
-    "description": "lunch",
-    "emoji": "🍱"
+const CHAT_SYS = `You are a personal finance ledger assistant. Parse natural language to record INCOME or EXPENSES.
+Respond ONLY with valid JSON, no markdown, no extra text:
+{"reply":"friendly message","action":"add","transaction":{"type":"income","amount":50000,"category":"Salary","description":"monthly salary","emoji":"💼","date":null}}
+action options: add, summary, delete, none
+transaction is null when action is not add
+type must be: income or expense
+date format: YYYY-MM-DD or null for today
+Income categories: Salary 💼, Freelance 💻, Business 🏢, Investment 📈, Gift 🎁, Refund 🔄, Other Income 💰
+Expense categories: Food 🍱, Transport 🚗, Shopping 🛍️, Entertainment 🎬, Health 💊, Bills 💡, Groceries 🛒, Rent 🏠, Education 📚, Other 📦`;
+
+const SCAN_SYS = `You are an expert at reading payment screenshots, UPI receipts, and bank statements. Extract ALL transactions.
+Respond ONLY with valid JSON, no markdown:
+{"summary":"what you found","transactions":[{"type":"income","amount":50000,"category":"Salary","description":"salary credit","emoji":"💼","date":"2024-01-15"}]}
+type: income or expense. date: YYYY-MM-DD or null.
+Extract every transaction. For bank statements extract both credits and debits.
+Income categories: Salary 💼, Freelance 💻, Business 🏢, Investment 📈, Gift 🎁, Refund 🔄, Other Income 💰
+Expense categories: Food 🍱, Transport 🚗, Shopping 🛍️, Entertainment 🎬, Health 💊, Bills 💡, Groceries 🛒, Rent 🏠, Education 📚, Other 📦`;
+
+const APPS_SCRIPT_CODE = `function doPost(e) {
+  try {
+    var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+    if (sheet.getLastRow() === 0) {
+      sheet.appendRow(["Date","Time","Type","Category","Description","Amount","Emoji","Running Balance"]);
+      sheet.getRange(1,1,1,8).setBackground("#3d3d66").setFontColor("#ffffff").setFontWeight("bold");
+      sheet.setFrozenRows(1);
+    }
+    var data = JSON.parse(e.postData.contents);
+    sheet.appendRow([data.date,data.time,data.type,data.category,data.description,data.amount,data.emoji,data.balance]);
+    var lastRow = sheet.getLastRow();
+    sheet.getRange(lastRow,1,1,8).setBackground(data.type==="INCOME"?"#e8f5e9":"#ffebee");
+    return ContentService.createTextOutput(JSON.stringify({status:"ok"})).setMimeType(ContentService.MimeType.JSON);
+  } catch(err) {
+    return ContentService.createTextOutput(JSON.stringify({status:"error",message:err.toString()})).setMimeType(ContentService.MimeType.JSON);
   }
+}`;
+
+const EXP_COLORS = {Food:"#f97316",Transport:"#3b82f6",Shopping:"#a855f7",Entertainment:"#ec4899",Health:"#22c55e",Bills:"#eab308",Groceries:"#14b8a6",Rent:"#f43f5e",Education:"#06b6d4",Other:"#94a3b8"};
+const INC_COLORS = {Salary:"#10b981",Freelance:"#6366f1",Business:"#f59e0b",Investment:"#3b82f6",Gift:"#ec4899",Refund:"#14b8a6","Other Income":"#94a3b8"};
+const ALL_COLORS = Object.assign({}, EXP_COLORS, INC_COLORS);
+const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const FMONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+const DAYS = ["S","M","T","W","T","F","S"];
+
+const fmt  = n => "₹" + Math.abs(Number(n)||0).toLocaleString("en-IN");
+const fmtT = d => d.toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+const fmtD = d => d.toLocaleDateString("en-IN", {day:"numeric", month:"short", year:"numeric"});
+const dKey = (y,m,d) => y+"-"+String(m+1).padStart(2,"0")+"-"+String(d).padStart(2,"0");
+const getDIM = (y,m) => new Date(y,m+1,0).getDate();
+const getFD  = (y,m) => new Date(y,m,1).getDay();
+
+function fileToBase64(file) {
+  return new Promise((res,rej) => { const r=new FileReader(); r.onload=()=>res(r.result.split(",")[1]); r.onerror=rej; r.readAsDataURL(file); });
 }
-
-Categories to use: Food 🍱, Transport 🚗, Shopping 🛍️, Entertainment 🎬, Health 💊, Bills 💡, Groceries 🛒, Other 📦
-
-If the message is not expense-related or is a greeting, set action to "none" and expense to null.
-If summarizing, set action to "summary" and expense to null.`;
-
-const CATEGORIES = {
-  Food: "🍱", Transport: "🚗", Shopping: "🛍️",
-  Entertainment: "🎬", Health: "💊", Bills: "💡",
-  Groceries: "🛒", Other: "📦"
-};
-
-const CAT_COLORS = {
-  Food: "#f97316", Transport: "#3b82f6", Shopping: "#a855f7",
-  Entertainment: "#ec4899", Health: "#22c55e", Bills: "#eab308",
-  Groceries: "#14b8a6", Other: "#94a3b8"
-};
-
-function formatTime(date) {
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+function parseJSON(raw) { try { return JSON.parse(raw.replace(/```json|```/g,"").trim()); } catch { return null; } }
+function ls(key, val) { try { if(val===undefined) return localStorage.getItem(key)||""; localStorage.setItem(key,val); } catch { return ""; } }
+function loadTxns() { try { const r=localStorage.getItem(LS_TXN); if(!r) return []; return JSON.parse(r).map(t=>({...t,date:new Date(t.date)})); } catch { return []; } }
+function saveTxns(txns) { try { localStorage.setItem(LS_TXN,JSON.stringify(txns.map(t=>({...t,date:t.date.toISOString()})))); } catch {} }
+async function sendToSheet(scriptUrl,txn,balance) {
+  const payload={date:txn.date.toLocaleDateString("en-IN",{day:"2-digit",month:"2-digit",year:"numeric"}),time:fmtT(txn.date),type:txn.type.toUpperCase(),category:txn.category,description:txn.description,amount:txn.type==="income"?txn.amount:-txn.amount,emoji:txn.emoji,balance};
+  await fetch(scriptUrl,{method:"POST",mode:"no-cors",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
 }
-
-function formatCurrency(n) {
-  return "₹" + Number(n).toLocaleString("en-IN");
+async function callGemini(apiKey,parts) {
+  const url=`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`;
+  const res=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({contents:[{parts}]})});
+  if(!res.ok){const err=await res.json().catch(()=>({})); throw new Error(err?.error?.message||`HTTP ${res.status}`);}
+  const data=await res.json();
+  if(data.error) throw new Error(data.error.message||"Gemini error");
+  return data.candidates?.[0]?.content?.parts?.[0]?.text||"{}";
 }
+function BoldText({text}){return(text||"").split(/(\*[^*]+\*)/g).map((s,i)=>s.startsWith("*")&&s.endsWith("*")?<strong key={i} style={{color:"#86efac"}}>{s.slice(1,-1)}</strong>:s);}
 
-export default function ExpenseTrackerAgent() {
-  const [messages, setMessages] = useState([
-    {
-      id: 1, from: "bot", time: new Date(),
-      text: "👋 Hi! I'm your expense tracker.\n\nJust message me like:\n• *spent 250 on lunch*\n• *paid 1200 for groceries*\n• *uber 85*\n• *show my expenses*\n• *total today*"
-    }
-  ]);
-  const [expenses, setExpenses] = useState([]);
-  const [input, setInput] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [tab, setTab] = useState("chat");
-  const bottomRef = useRef(null);
-  const inputRef = useRef(null);
+export default function App() {
+  const now=new Date();
+  const [geminiKey,setGeminiKey]=useState(()=>ls(LS_KEY));
+  const [scriptUrl,setScriptUrl]=useState(()=>ls(LS_SCRIPT));
+  const [transactions,setTransactions]=useState(loadTxns);
+  const [step,setStep]=useState(()=>ls(LS_KEY)?"done":"gemini");
+  const [keyDraft,setKeyDraft]=useState("");
+  const [keyError,setKeyError]=useState("");
+  const [urlDraft,setUrlDraft]=useState("");
+  const [sheetMsg,setSheetMsg]=useState("");
+  const [copied,setCopied]=useState(false);
+  const [messages,setMessages]=useState([{id:1,from:"bot",time:new Date(),text:"👋 Welcome to *Finance Ledger*!\n\n💬 Type to log expenses or income\n📷 Upload payment screenshots\n📄 Upload bank PDFs"}]);
+  const [input,setInput]=useState("");
+  const [loading,setLoading]=useState(false);
+  const [tab,setTab]=useState("chat");
+  const [scanResult,setScanResult]=useState(null);
+  const [dragOver,setDragOver]=useState(false);
+  const [calMonth,setCalMonth]=useState({y:now.getFullYear(),m:now.getMonth()});
+  const [calSelected,setCalSelected]=useState(null);
+  const [ledgerFilter,setLedgerFilter]=useState("all");
+  const [ledgerMonth,setLedgerMonth]=useState("all");
+  const bottomRef=useRef(null);
+  const fileRef=useRef(null);
+  const pdfRef=useRef(null);
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, loading]);
+  useEffect(()=>{saveTxns(transactions);},[transactions]);
+  useEffect(()=>{bottomRef.current?.scrollIntoView({behavior:"smooth"});},[messages,loading]);
 
-  async function sendMessage() {
-    const text = input.trim();
-    if (!text || loading) return;
-    setInput("");
+  function saveGeminiKey(){const k=keyDraft.trim();if(!k){setKeyError("Please enter your API key.");return;}if(!k.startsWith("AIza")||k.length<30){setKeyError("Key should start with AIza. Re-copy from AI Studio.");return;}ls(LS_KEY,k);setGeminiKey(k);setStep("sheets");}
+  function saveScriptUrl(){const u=urlDraft.trim();if(u&&!u.startsWith("https://script.google.com")){alert("URL should start with https://script.google.com");return;}ls(LS_SCRIPT,u||"skip");setScriptUrl(u||"skip");setStep("done");}
 
-    const userMsg = { id: Date.now(), from: "user", time: new Date(), text };
-    setMessages(prev => [...prev, userMsg]);
-    setLoading(true);
+  function addTxns(txns){
+    const mapped=txns.map((t,i)=>({id:Date.now()+i,type:t.type==="income"?"income":"expense",amount:Number(t.amount)||0,category:t.category||"Other",description:t.description||"",emoji:t.emoji||"📦",date:t.date?new Date(t.date+"T00:00:00"):new Date()}));
+    setTransactions(prev=>{
+      const updated=[...prev,...mapped];
+      if(scriptUrl&&scriptUrl!=="skip"){const bal=updated.filter(t=>t.type==="income").reduce((a,t)=>a+t.amount,0)-updated.filter(t=>t.type==="expense").reduce((a,t)=>a+t.amount,0);mapped.forEach(t=>{setSheetMsg("📤 Saving...");sendToSheet(scriptUrl,t,bal).then(()=>setSheetMsg("✅ Saved!")).catch(()=>setSheetMsg("⚠️ Failed")).finally(()=>setTimeout(()=>setSheetMsg(""),3000));});}
+      return updated;
+    });
+    return mapped;
+  }
 
-    const expenseSummary = expenses.length
-      ? `\n\nCurrent expenses logged (${expenses.length} total, sum ₹${expenses.reduce((a, e) => a + e.amount, 0)}):\n` +
-        expenses.slice(-10).map(e => `- ${e.emoji} ${e.description} ₹${e.amount} (${e.category})`).join("\n")
-      : "\n\nNo expenses logged yet.";
+  const totalIncome=transactions.filter(t=>t.type==="income").reduce((a,t)=>a+t.amount,0);
+  const totalExpense=transactions.filter(t=>t.type==="expense").reduce((a,t)=>a+t.amount,0);
+  const balance=totalIncome-totalExpense;
 
-    try {
-      const res = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: "claude-sonnet-4-20250514",
-          max_tokens: 500,
-          system: SYSTEM_PROMPT + expenseSummary,
-          messages: [{ role: "user", content: text }]
-        })
-      });
-
-      const data = await res.json();
-      const raw = data.content?.map(c => c.text || "").join("") || "{}";
-
-      let parsed;
-      try {
-        const clean = raw.replace(/```json|```/g, "").trim();
-        parsed = JSON.parse(clean);
-      } catch {
-        parsed = { reply: raw, action: "none", expense: null };
-      }
-
-      if (parsed.action === "add" && parsed.expense) {
-        const newExp = {
-          id: Date.now(),
-          ...parsed.expense,
-          date: new Date(),
-          emoji: parsed.expense.emoji || CATEGORIES[parsed.expense.category] || "📦"
-        };
-        setExpenses(prev => [...prev, newExp]);
-      }
-
-      if (parsed.action === "delete") {
-        setExpenses(prev => prev.slice(0, -1));
-      }
-
-      const botMsg = {
-        id: Date.now() + 1, from: "bot", time: new Date(),
-        text: parsed.reply || "Got it!",
-        expense: parsed.action === "add" ? parsed.expense : null
-      };
-      setMessages(prev => [...prev, botMsg]);
-    } catch (e) {
-      setMessages(prev => [...prev, {
-        id: Date.now() + 1, from: "bot", time: new Date(),
-        text: "⚠️ Something went wrong. Please try again."
-      }]);
-    }
+  async function sendChat(){
+    const text=input.trim();if(!text||loading)return;setInput("");
+    setMessages(p=>[...p,{id:Date.now(),from:"user",time:new Date(),text}]);setLoading(true);
+    const recent=transactions.slice(-8).map(t=>`[${t.type}] ${t.emoji} ${t.description} ${fmt(t.amount)}`).join("\n");
+    const ctx=transactions.length?`\n\nLedger: ${transactions.length} txns. Income ${fmt(totalIncome)}, Expenses ${fmt(totalExpense)}, Balance ${fmt(balance)}\nRecent:\n${recent}`:"\n\nLedger empty.";
+    try{
+      const raw=await callGemini(geminiKey,[{text:CHAT_SYS+ctx+"\n\nUser: "+text}]);
+      const parsed=parseJSON(raw)||{reply:raw,action:"none",transaction:null};
+      if(parsed.action==="add"&&parsed.transaction)addTxns([parsed.transaction]);
+      if(parsed.action==="delete")setTransactions(p=>p.slice(0,-1));
+      setMessages(p=>[...p,{id:Date.now()+1,from:"bot",time:new Date(),text:parsed.reply||"Got it!",transaction:parsed.action==="add"?parsed.transaction:null}]);
+    }catch(e){setMessages(p=>[...p,{id:Date.now()+1,from:"bot",time:new Date(),text:"⚠️ "+e.message}]);}
     setLoading(false);
   }
 
-  function handleKey(e) {
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+  async function scanFile(file){
+    const isImg=file.type.startsWith("image/"),isPDF=file.type==="application/pdf";
+    if(!isImg&&!isPDF){setMessages(p=>[...p,{id:Date.now(),from:"bot",time:new Date(),text:"⚠️ Please upload an image or PDF."}]);return;}
+    setLoading(true);const b64=await fileToBase64(file);
+    setMessages(p=>[...p,{id:Date.now(),from:"user",time:new Date(),text:"📎 "+file.name,isFile:true,fileName:file.name,fileType:isPDF?"pdf":"image"},{id:Date.now()+1,from:"bot",time:new Date(),text:"🔍 Scanning..."}]);
+    try{
+      const parts=[{text:SCAN_SYS+"\n\nExtract all transactions from this file:"},{inline_data:{mime_type:isImg?file.type:"application/pdf",data:b64}}];
+      const raw=await callGemini(geminiKey,parts);const parsed=parseJSON(raw);
+      if(!parsed?.transactions?.length){setMessages(p=>[...p,{id:Date.now(),from:"bot",time:new Date(),text:"😕 No transactions found."}]);setLoading(false);return;}
+      setScanResult({transactions:parsed.transactions,summary:parsed.summary||"",fileName:file.name});
+      setMessages(p=>[...p,{id:Date.now(),from:"bot",time:new Date(),text:`✅ Found *${parsed.transactions.length} transactions*!\n\n${parsed.summary||""}\n\nReview below.`,hasScanAction:true}]);
+      setTab("review");
+    }catch(e){setMessages(p=>[...p,{id:Date.now(),from:"bot",time:new Date(),text:"⚠️ "+e.message}]);}
+    setLoading(false);
   }
 
-  const totalSpent = expenses.reduce((a, e) => a + e.amount, 0);
-  const byCategory = expenses.reduce((acc, e) => {
-    acc[e.category] = (acc[e.category] || 0) + e.amount;
-    return acc;
-  }, {});
+  function handleFile(e){const f=e.target.files?.[0];if(f)scanFile(f);e.target.value="";}
+  function handleDrop(e){e.preventDefault();setDragOver(false);const f=e.dataTransfer.files?.[0];if(f)scanFile(f);}
+  function confirmScan(){if(!scanResult)return;const added=addTxns(scanResult.transactions);const inc=added.filter(t=>t.type==="income").reduce((a,t)=>a+t.amount,0);const exp=added.filter(t=>t.type==="expense").reduce((a,t)=>a+t.amount,0);setMessages(p=>[...p,{id:Date.now(),from:"bot",time:new Date(),text:`🎉 Recorded *${added.length} transactions*!\n📈 ${fmt(inc)}\n📉 ${fmt(exp)}`}]);setScanResult(null);setTab("chat");}
+  function rejectScan(){setScanResult(null);setMessages(p=>[...p,{id:Date.now(),from:"bot",time:new Date(),text:"↩️ Discarded."}]);setTab("chat");}
+  function removeItem(i){setScanResult(p=>{if(!p)return p;const t=p.transactions.filter((_,j)=>j!==i);if(!t.length){setTimeout(rejectScan,0);return null;}return{...p,transactions:t};});}
 
-  const todayExpenses = expenses.filter(e => {
-    const today = new Date();
-    return e.date.toDateString() === today.toDateString();
-  });
-  const todayTotal = todayExpenses.reduce((a, e) => a + e.amount, 0);
+  const txnsOnDay=(y,m,d)=>transactions.filter(t=>t.date.getFullYear()===y&&t.date.getMonth()===m&&t.date.getDate()===d);
+  const selDayTxns=calSelected?transactions.filter(t=>dKey(t.date.getFullYear(),t.date.getMonth(),t.date.getDate())===calSelected):[];
+  const mKeys=[...new Set(transactions.map(t=>t.date.getFullYear()+"-"+String(t.date.getMonth()+1).padStart(2,"0")))].sort().reverse();
+  const filtered=transactions.filter(t=>{const mk=t.date.getFullYear()+"-"+String(t.date.getMonth()+1).padStart(2,"0");return(ledgerMonth==="all"||mk===ledgerMonth)&&(ledgerFilter==="all"||t.type===ledgerFilter);}).sort((a,b)=>b.date-a.date);
+  const grouped=filtered.reduce((acc,t)=>{const k=fmtD(t.date);if(!acc[k])acc[k]=[];acc[k].push(t);return acc;},{});
+  const monthly=(()=>{const m={};transactions.forEach(t=>{const k=t.date.getFullYear()+"-"+String(t.date.getMonth()+1).padStart(2,"0");if(!m[k])m[k]={inc:0,exp:0,label:MONTHS[t.date.getMonth()]+"'"+String(t.date.getFullYear()).slice(2)};if(t.type==="income")m[k].inc+=t.amount;else m[k].exp+=t.amount;});return Object.values(m).slice(-6);})();
+  const expCats=(()=>{const c={};transactions.filter(t=>t.type==="expense").forEach(t=>{c[t.category]=(c[t.category]||0)+t.amount;});return Object.entries(c).sort((a,b)=>b[1]-a[1]).slice(0,6);})();
+  const incCats=(()=>{const c={};transactions.filter(t=>t.type==="income").forEach(t=>{c[t.category]=(c[t.category]||0)+t.amount;});return Object.entries(c).sort((a,b)=>b[1]-a[1]).slice(0,4);})();
+  const maxBar=monthly.length?Math.max(...monthly.flatMap(m=>[m.inc,m.exp]),1):1;
+  const tabs=[{id:"chat",icon:"💬"},{id:"ledger",icon:"📒"},{id:"calendar",icon:"📅"},{id:"stats",icon:"📊"},...(scanResult?[{id:"review",icon:"🔍",badge:scanResult.transactions.length}]:[])];
+  const card={background:"#13131a",border:"1px solid rgba(255,255,255,0.05)",borderRadius:14,padding:"12px 14px",marginBottom:12};
+  const inp={width:"100%",background:"#161620",border:"1px solid rgba(255,255,255,0.1)",borderRadius:12,padding:"11px 14px",color:"#e2e8f0",fontSize:13,fontFamily:"inherit",boxSizing:"border-box",outline:"none"};
 
-  return (
-    <div style={{
-      fontFamily: "'Segoe UI', system-ui, sans-serif",
-      background: "#0a0a0a",
-      minHeight: "100vh",
-      display: "flex",
-      flexDirection: "column",
-      alignItems: "center",
-      justifyContent: "center",
-      padding: "16px"
-    }}>
-      <div style={{
-        width: "100%", maxWidth: "420px",
-        background: "#111",
-        borderRadius: "24px",
-        overflow: "hidden",
-        boxShadow: "0 32px 80px rgba(0,0,0,0.8), 0 0 0 1px rgba(255,255,255,0.06)",
-        display: "flex", flexDirection: "column",
-        height: "min(780px, 95vh)"
-      }}>
+  if(step==="gemini")return(<div style={{fontFamily:"'Segoe UI',sans-serif",background:"#030305",minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",padding:16}}><div style={{width:"100%",maxWidth:400,background:"#0e0e14",borderRadius:24,border:"1px solid rgba(255,255,255,0.08)",padding:28}}><div style={{textAlign:"center",marginBottom:22}}><div style={{fontSize:50,marginBottom:10}}>⚖️</div><div style={{color:"#fff",fontWeight:800,fontSize:22}}>Finance Ledger</div><div style={{color:"#444",fontSize:13,marginTop:4}}>Step 1 of 2 — AI Setup</div></div><div style={{background:"rgba(16,185,129,0.08)",border:"1px solid rgba(16,185,129,0.2)",borderRadius:14,padding:14,marginBottom:18}}><div style={{color:"#34d399",fontWeight:700,fontSize:13,marginBottom:8}}>✅ 100% Free</div><div style={{color:"#666",fontSize:12,lineHeight:1.85}}>1. Go to <span style={{color:"#60a5fa"}}>aistudio.google.com</span><br/>2. Sign in with Google<br/>3. Click "Get API Key"<br/>4. Create API Key in new project<br/>5. Copy and paste below</div></div><div style={{color:"#555",fontSize:11,marginBottom:6,textTransform:"uppercase",letterSpacing:0.8}}>Gemini API Key</div><input type="password" value={keyDraft} onChange={e=>{setKeyDraft(e.target.value);setKeyError("");}} onKeyDown={e=>{if(e.key==="Enter")saveGeminiKey();}} placeholder="AIzaSy..." style={{...inp,border:"1px solid "+(keyError?"rgba(239,68,68,0.5)":"rgba(255,255,255,0.1)"),marginBottom:keyError?6:14}}/>{keyError&&<div style={{color:"#f87171",fontSize:12,marginBottom:10}}>{keyError}</div>}<button onClick={saveGeminiKey} disabled={!keyDraft.trim()} style={{width:"100%",padding:"13px 0",borderRadius:14,background:keyDraft.trim()?"linear-gradient(135deg,#4338ca,#6366f1)":"#1e1e28",border:"none",color:"#fff",fontWeight:700,fontSize:15,cursor:keyDraft.trim()?"pointer":"default",marginBottom:10}}>Save & Continue →</button><div style={{textAlign:"center",color:"#2a2a2a",fontSize:11}}>🔒 Saved in your browser only</div></div></div>);
 
-        {/* Header */}
-        <div style={{
-          background: "linear-gradient(135deg, #1a472a 0%, #16a34a 100%)",
-          padding: "16px 20px",
-          display: "flex", alignItems: "center", gap: "12px"
-        }}>
-          <div style={{
-            width: 44, height: 44, borderRadius: "50%",
-            background: "rgba(255,255,255,0.15)",
-            display: "flex", alignItems: "center", justifyContent: "center",
-            fontSize: 22
-          }}>💰</div>
-          <div style={{ flex: 1 }}>
-            <div style={{ color: "#fff", fontWeight: 700, fontSize: 16 }}>Expense Tracker</div>
-            <div style={{ color: "rgba(255,255,255,0.7)", fontSize: 12 }}>
-              {loading ? "typing..." : "AI Agent • Online"}
-            </div>
-          </div>
-          <div style={{
-            background: "rgba(255,255,255,0.15)",
-            borderRadius: 20, padding: "4px 12px",
-            color: "#fff", fontSize: 13, fontWeight: 600
-          }}>
-            {formatCurrency(totalSpent)}
-          </div>
-        </div>
+  if(step==="sheets")return(<div style={{fontFamily:"'Segoe UI',sans-serif",background:"#030305",minHeight:"100vh",display:"flex",alignItems:"center",justifyContent:"center",padding:16,overflowY:"auto"}}><div style={{width:"100%",maxWidth:460,background:"#0e0e14",borderRadius:24,border:"1px solid rgba(255,255,255,0.08)",padding:28,margin:"20px auto"}}><div style={{textAlign:"center",marginBottom:20}}><div style={{fontSize:44,marginBottom:8}}>📊</div><div style={{color:"#fff",fontWeight:800,fontSize:20}}>Connect Google Sheets</div><div style={{color:"#444",fontSize:13,marginTop:4}}>Step 2 of 2 — Optional</div></div><div style={{background:"#13131a",border:"1px solid rgba(255,255,255,0.06)",borderRadius:14,padding:16,marginBottom:16}}><div style={{color:"#a5b4fc",fontWeight:700,fontSize:13,marginBottom:12}}>How to connect:</div>{[["1","Create a Google Sheet","sheets.google.com → click +"],["2","Open Apps Script","Extensions → Apps Script"],["3","Paste code","Copy code below → paste → Save"],["4","Deploy","Deploy → New deployment → Web App → Anyone → Deploy → copy URL"],["5","Paste URL below","Paste Web App URL and click Save"]].map(([n,t,d])=>(<div key={n} style={{display:"flex",gap:10,marginBottom:10}}><div style={{width:22,height:22,borderRadius:"50%",background:"rgba(99,102,241,0.3)",color:"#a5b4fc",fontSize:11,fontWeight:700,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}>{n}</div><div><div style={{color:"#e2e8f0",fontSize:12,fontWeight:600,marginBottom:2}}>{t}</div><div style={{color:"#555",fontSize:11}}>{d}</div></div></div>))}</div><div style={{marginBottom:16}}><div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}><div style={{color:"#555",fontSize:11,textTransform:"uppercase",letterSpacing:0.8}}>Apps Script Code</div><button onClick={()=>{navigator.clipboard.writeText(APPS_SCRIPT_CODE);setCopied(true);setTimeout(()=>setCopied(false),2000);}} style={{background:copied?"rgba(16,185,129,0.2)":"rgba(99,102,241,0.2)",border:"1px solid "+(copied?"rgba(16,185,129,0.3)":"rgba(99,102,241,0.3)"),borderRadius:8,padding:"3px 10px",color:copied?"#34d399":"#a5b4fc",fontSize:11,fontWeight:600,cursor:"pointer"}}>{copied?"✅ Copied!":"📋 Copy Code"}</button></div><pre style={{background:"#0a0a0f",border:"1px solid rgba(255,255,255,0.06)",borderRadius:10,padding:10,fontSize:10,color:"#64748b",overflow:"auto",maxHeight:110,margin:0}}>{APPS_SCRIPT_CODE}</pre></div><div style={{color:"#555",fontSize:11,marginBottom:6,textTransform:"uppercase",letterSpacing:0.8}}>Web App URL</div><input type="text" value={urlDraft} onChange={e=>setUrlDraft(e.target.value)} placeholder="https://script.google.com/macros/s/.../exec" style={{...inp,marginBottom:14}}/><button onClick={saveScriptUrl} style={{width:"100%",padding:"13px 0",borderRadius:14,background:"linear-gradient(135deg,#166534,#16a34a)",border:"none",color:"#fff",fontWeight:700,fontSize:14,cursor:"pointer",marginBottom:10}}>{urlDraft.trim()?"✅ Save & Start →":"⏭ Skip (local only)"}</button></div></div>);
 
-        {/* Tabs */}
-        <div style={{
-          display: "flex", background: "#1a1a1a",
-          borderBottom: "1px solid rgba(255,255,255,0.06)"
-        }}>
-          {["chat", "expenses", "summary"].map(t => (
-            <button key={t} onClick={() => setTab(t)} style={{
-              flex: 1, padding: "10px 0",
-              background: "none", border: "none",
-              color: tab === t ? "#22c55e" : "#666",
-              fontSize: 13, fontWeight: 600, cursor: "pointer",
-              textTransform: "capitalize",
-              borderBottom: tab === t ? "2px solid #22c55e" : "2px solid transparent",
-              transition: "all 0.2s"
-            }}>{t === "chat" ? "💬 Chat" : t === "expenses" ? "📋 Log" : "📊 Summary"}</button>
-          ))}
-        </div>
+  return(<div style={{fontFamily:"'Segoe UI',sans-serif",background:"#030305",minHeight:"100vh",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",padding:12}}><div onDragOver={e=>{e.preventDefault();setDragOver(true);}} onDragLeave={()=>setDragOver(false)} onDrop={handleDrop} style={{width:"100%",maxWidth:440,background:"#0c0c10",borderRadius:28,border:dragOver?"2px dashed #6366f1":"1px solid rgba(255,255,255,0.07)",overflow:"hidden",boxShadow:"0 50px 120px rgba(0,0,0,0.95)",display:"flex",flexDirection:"column",height:"min(860px,97vh)",position:"relative"}}>
+    <div style={{background:"linear-gradient(135deg,#0a0a14,#111128)",padding:"14px 16px 10px",borderBottom:"1px solid rgba(255,255,255,0.06)"}}><div style={{display:"flex",alignItems:"center",gap:10,marginBottom:12}}><div style={{width:42,height:42,borderRadius:14,background:"linear-gradient(135deg,#6366f1,#8b5cf6)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:20}}>⚖️</div><div style={{flex:1}}><div style={{color:"#fff",fontWeight:800,fontSize:17}}>Finance Ledger</div><div style={{color:"#444",fontSize:11}}>{sheetMsg||(loading?"⏳ thinking...":(scriptUrl&&scriptUrl!=="skip"?"● Gemini + Sheets":"● Gemini AI"))}</div></div><button onClick={()=>{setStep("gemini");setKeyDraft("");setKeyError("");}} style={{background:"rgba(99,102,241,0.12)",border:"1px solid rgba(99,102,241,0.2)",borderRadius:10,padding:"5px 10px",color:"#6366f1",fontSize:12,cursor:"pointer"}}>⚙️</button></div><div style={{display:"flex",gap:8}}>{[["Income",totalIncome,"rgba(16,185,129,0.1)","rgba(16,185,129,0.2)","#6ee7b7","#34d399"],["Expenses",totalExpense,"rgba(239,68,68,0.08)","rgba(239,68,68,0.18)","#fca5a5","#f87171"],["Balance",balance,balance>=0?"rgba(99,102,241,0.1)":"rgba(239,68,68,0.08)",balance>=0?"rgba(99,102,241,0.25)":"rgba(239,68,68,0.2)","#a5b4fc",balance>=0?"#818cf8":"#f87171"]].map(([label,val,bg,bdr,lc,vc])=>(<div key={label} style={{flex:1,background:bg,border:"1px solid "+bdr,borderRadius:12,padding:"8px 10px",textAlign:"center"}}><div style={{color:lc,fontSize:10,fontWeight:600,textTransform:"uppercase",letterSpacing:0.8,marginBottom:2}}>{label}</div><div style={{color:vc,fontWeight:800,fontSize:15}}>{label==="Balance"&&val<0?"-":""}{fmt(val)}</div></div>))}</div></div>
+    <div style={{display:"flex",background:"#09090d",borderBottom:"1px solid rgba(255,255,255,0.05)"}}>{tabs.map(t=>(<button key={t.id} onClick={()=>setTab(t.id)} style={{flex:1,padding:"10px 4px",background:"none",border:"none",color:tab===t.id?"#818cf8":"#333",fontSize:18,cursor:"pointer",borderBottom:tab===t.id?"2px solid #6366f1":"2px solid transparent",position:"relative"}}>{t.icon}{t.badge&&<span style={{background:"#ef4444",color:"#fff",fontSize:8,fontWeight:700,borderRadius:"50%",width:14,height:14,display:"inline-flex",alignItems:"center",justifyContent:"center",position:"absolute",top:6,right:"18%"}}>{t.badge}</span>}</button>))}</div>
 
-        {/* Chat Tab */}
-        {tab === "chat" && (
-          <>
-            <div style={{
-              flex: 1, overflowY: "auto", padding: "16px",
-              background: "#0d1117",
-              backgroundImage: "radial-gradient(circle at 20% 80%, rgba(22,163,74,0.05) 0%, transparent 50%)"
-            }}>
-              {messages.map(msg => (
-                <div key={msg.id} style={{
-                  display: "flex",
-                  justifyContent: msg.from === "user" ? "flex-end" : "flex-start",
-                  marginBottom: 8
-                }}>
-                  <div style={{
-                    maxWidth: "78%",
-                    background: msg.from === "user"
-                      ? "linear-gradient(135deg, #16a34a, #15803d)"
-                      : "#1e2530",
-                    borderRadius: msg.from === "user"
-                      ? "18px 18px 4px 18px"
-                      : "18px 18px 18px 4px",
-                    padding: "10px 14px",
-                    boxShadow: "0 2px 8px rgba(0,0,0,0.3)"
-                  }}>
-                    {msg.expense && (
-                      <div style={{
-                        background: "rgba(0,0,0,0.2)",
-                        borderRadius: 10, padding: "6px 10px",
-                        marginBottom: 6, display: "flex",
-                        alignItems: "center", gap: 8
-                      }}>
-                        <span style={{ fontSize: 20 }}>{msg.expense.emoji}</span>
-                        <div>
-                          <div style={{ color: "#fff", fontWeight: 700, fontSize: 15 }}>
-                            {formatCurrency(msg.expense.amount)}
-                          </div>
-                          <div style={{ color: "rgba(255,255,255,0.6)", fontSize: 11 }}>
-                            {msg.expense.category}
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                    <div style={{
-                      color: "#e2e8f0", fontSize: 14, lineHeight: 1.5,
-                      whiteSpace: "pre-wrap"
-                    }}>
-                      {msg.text.replace(/\*(.*?)\*/g, "$1")}
-                    </div>
-                    <div style={{
-                      color: "rgba(255,255,255,0.4)", fontSize: 10,
-                      textAlign: "right", marginTop: 4
-                    }}>{formatTime(msg.time)}</div>
-                  </div>
-                </div>
-              ))}
-              {loading && (
-                <div style={{ display: "flex", justifyContent: "flex-start", marginBottom: 8 }}>
-                  <div style={{
-                    background: "#1e2530", borderRadius: "18px 18px 18px 4px",
-                    padding: "12px 16px", display: "flex", gap: 4
-                  }}>
-                    {[0, 1, 2].map(i => (
-                      <div key={i} style={{
-                        width: 7, height: 7, borderRadius: "50%",
-                        background: "#22c55e",
-                        animation: "bounce 1.2s infinite",
-                        animationDelay: `${i * 0.2}s`
-                      }} />
-                    ))}
-                  </div>
-                </div>
-              )}
-              <div ref={bottomRef} />
-            </div>
+    {tab==="chat"&&(<div style={{display:"flex",flexDirection:"column",flex:1,overflow:"hidden"}}><div style={{flex:1,overflowY:"auto",padding:"12px 12px 6px",background:"#0b0b0f"}}>{messages.map(msg=>(<div key={msg.id} style={{display:"flex",justifyContent:msg.from==="user"?"flex-end":"flex-start",marginBottom:6,alignItems:"flex-end",gap:6}}>{msg.from==="bot"&&<div style={{width:26,height:26,borderRadius:"50%",background:"rgba(99,102,241,0.2)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,flexShrink:0}}>⚖️</div>}<div style={{maxWidth:"76%",background:msg.from==="user"?"linear-gradient(135deg,#4338ca,#6366f1)":"#14141c",borderRadius:msg.from==="user"?"16px 16px 4px 16px":"4px 16px 16px 16px",padding:"9px 12px",border:msg.from==="bot"?"1px solid rgba(255,255,255,0.06)":"none"}}>{msg.isFile&&<div style={{background:"rgba(255,255,255,0.05)",borderRadius:8,padding:"5px 8px",marginBottom:6,display:"flex",alignItems:"center",gap:6}}><span>{msg.fileType==="pdf"?"📄":"🖼️"}</span><span style={{color:"#555",fontSize:11}}>{msg.fileName}</span></div>}{msg.transaction&&(<div style={{background:msg.transaction.type==="income"?"rgba(16,185,129,0.12)":"rgba(239,68,68,0.1)",border:"1px solid "+(msg.transaction.type==="income"?"rgba(16,185,129,0.25)":"rgba(239,68,68,0.2)"),borderRadius:10,padding:"7px 10px",marginBottom:7,display:"flex",alignItems:"center",gap:10}}><span style={{fontSize:20}}>{msg.transaction.emoji}</span><div><div style={{color:msg.transaction.type==="income"?"#34d399":"#f87171",fontWeight:700,fontSize:15}}>{msg.transaction.type==="income"?"+":"-"}{fmt(msg.transaction.amount)}</div><div style={{color:"rgba(255,255,255,0.4)",fontSize:11}}>{msg.transaction.category}</div></div></div>)}<div style={{color:msg.from==="user"?"#c7d2fe":"#9ca3af",fontSize:13.5,lineHeight:1.55,whiteSpace:"pre-wrap"}}><BoldText text={msg.text}/></div>{msg.hasScanAction&&<button onClick={()=>setTab("review")} style={{marginTop:7,background:"rgba(99,102,241,0.15)",border:"1px solid rgba(99,102,241,0.3)",borderRadius:9,padding:"4px 11px",color:"#a5b4fc",fontSize:12,fontWeight:600,cursor:"pointer"}}>→ Review</button>}<div style={{color:"rgba(255,255,255,0.2)",fontSize:10,textAlign:"right",marginTop:3}}>{fmtT(msg.time)}</div></div></div>))}{loading&&(<div style={{display:"flex",justifyContent:"flex-start",marginBottom:6,alignItems:"flex-end",gap:6}}><div style={{width:26,height:26,borderRadius:"50%",background:"rgba(99,102,241,0.2)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:12}}>⚖️</div><div style={{background:"#14141c",border:"1px solid rgba(255,255,255,0.06)",borderRadius:"4px 16px 16px 16px",padding:"11px 14px",display:"flex",gap:5}}>{[0,1,2].map(i=><div key={i} style={{width:7,height:7,borderRadius:"50%",background:"#6366f1",animation:"pulse 1.2s infinite",animationDelay:(i*0.2)+"s"}}/>)}</div></div>)}<div ref={bottomRef}/></div><div style={{background:"#09090d",borderTop:"1px solid rgba(255,255,255,0.04)",padding:"6px 12px",display:"flex",gap:6,alignItems:"center"}}><input ref={fileRef} type="file" accept="image/*" style={{display:"none"}} onChange={handleFile}/><input ref={pdfRef} type="file" accept=".pdf,application/pdf" style={{display:"none"}} onChange={handleFile}/><button onClick={()=>fileRef.current?.click()} style={{display:"flex",alignItems:"center",gap:4,background:"rgba(59,130,246,0.1)",border:"1px solid rgba(59,130,246,0.2)",borderRadius:9,padding:"5px 9px",color:"#60a5fa",fontSize:11,fontWeight:600,cursor:"pointer"}}>📷 Screenshot</button><button onClick={()=>pdfRef.current?.click()} style={{display:"flex",alignItems:"center",gap:4,background:"rgba(168,85,247,0.1)",border:"1px solid rgba(168,85,247,0.2)",borderRadius:9,padding:"5px 9px",color:"#c084fc",fontSize:11,fontWeight:600,cursor:"pointer"}}>📄 Bank PDF</button>{scriptUrl&&scriptUrl!=="skip"&&<span style={{color:"#22c55e",fontSize:10,marginLeft:"auto"}}>📊 Sheets on</span>}</div><div style={{padding:"8px 12px 10px",background:"#0c0c10",borderTop:"1px solid rgba(255,255,255,0.05)",display:"flex",gap:8,alignItems:"flex-end"}}><textarea value={input} onChange={e=>setInput(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();sendChat();}}} placeholder='"salary 50000" or "lunch 250"...' rows={1} style={{flex:1,background:"#161620",border:"1px solid rgba(255,255,255,0.07)",borderRadius:18,padding:"9px 14px",color:"#e2e8f0",fontSize:13.5,resize:"none",fontFamily:"inherit",lineHeight:1.4,maxHeight:70,overflowY:"auto",outline:"none"}}/><button onClick={sendChat} disabled={!input.trim()||loading} style={{width:40,height:40,borderRadius:"50%",background:input.trim()&&!loading?"linear-gradient(135deg,#4338ca,#6366f1)":"#161620",border:"none",cursor:input.trim()&&!loading?"pointer":"default",color:"#fff",fontSize:17,flexShrink:0,display:"flex",alignItems:"center",justifyContent:"center"}}>➤</button></div></div>)}
 
-            {/* Input */}
-            <div style={{
-              padding: "12px 16px",
-              background: "#111",
-              borderTop: "1px solid rgba(255,255,255,0.06)",
-              display: "flex", gap: 10, alignItems: "flex-end"
-            }}>
-              <textarea
-                ref={inputRef}
-                value={input}
-                onChange={e => setInput(e.target.value)}
-                onKeyDown={handleKey}
-                placeholder="Type an expense... e.g. lunch 250"
-                rows={1}
-                style={{
-                  flex: 1, background: "#1e2530",
-                  border: "1px solid rgba(255,255,255,0.1)",
-                  borderRadius: 22, padding: "10px 16px",
-                  color: "#e2e8f0", fontSize: 14, resize: "none",
-                  outline: "none", fontFamily: "inherit",
-                  lineHeight: 1.4,
-                  maxHeight: 80, overflowY: "auto"
-                }}
-              />
-              <button onClick={sendMessage} disabled={!input.trim() || loading} style={{
-                width: 44, height: 44, borderRadius: "50%",
-                background: input.trim() && !loading
-                  ? "linear-gradient(135deg, #16a34a, #15803d)"
-                  : "#2d2d2d",
-                border: "none", cursor: input.trim() && !loading ? "pointer" : "default",
-                display: "flex", alignItems: "center", justifyContent: "center",
-                fontSize: 18, transition: "all 0.2s", flexShrink: 0
-              }}>
-                ➤
-              </button>
-            </div>
-          </>
-        )}
+    {tab==="ledger"&&(<div style={{flex:1,overflowY:"auto",padding:12,background:"#0b0b0f"}}><div style={{display:"flex",gap:6,marginBottom:10,flexWrap:"wrap"}}>{["all","income","expense"].map(f=>(<button key={f} onClick={()=>setLedgerFilter(f)} style={{padding:"4px 12px",borderRadius:20,border:"none",cursor:"pointer",fontSize:12,fontWeight:600,background:ledgerFilter===f?(f==="income"?"rgba(16,185,129,0.2)":f==="expense"?"rgba(239,68,68,0.2)":"rgba(99,102,241,0.2)"):"#161620",color:ledgerFilter===f?(f==="income"?"#34d399":f==="expense"?"#f87171":"#a5b4fc"):"#444"}}>{f==="all"?"All":f==="income"?"📈 Income":"📉 Expenses"}</button>))}<select value={ledgerMonth} onChange={e=>setLedgerMonth(e.target.value)} style={{marginLeft:"auto",background:"#161620",border:"1px solid rgba(255,255,255,0.07)",borderRadius:9,padding:"4px 8px",color:"#888",fontSize:11,cursor:"pointer",outline:"none"}}><option value="all">All months</option>{mKeys.map(mk=>{const p=mk.split("-");return<option key={mk} value={mk}>{MONTHS[parseInt(p[1])-1]} {p[0]}</option>;})}</select></div>{!filtered.length?<div style={{textAlign:"center",color:"#2a2a2a",marginTop:60}}><div style={{fontSize:44,marginBottom:10}}>📭</div>No transactions yet.</div>:Object.entries(grouped).map(([ds,txns])=>{const dI=txns.filter(t=>t.type==="income").reduce((a,t)=>a+t.amount,0);const dE=txns.filter(t=>t.type==="expense").reduce((a,t)=>a+t.amount,0);return(<div key={ds} style={{marginBottom:14}}><div style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}><div style={{color:"#333",fontSize:11,fontWeight:700,textTransform:"uppercase",letterSpacing:0.8}}>{ds}</div><div style={{flex:1,height:1,background:"rgba(255,255,255,0.04)"}}/>{dI>0&&<span style={{color:"#34d399",fontSize:11,fontWeight:700}}>+{fmt(dI)}</span>}{dE>0&&<span style={{color:"#f87171",fontSize:11,fontWeight:700}}>-{fmt(dE)}</span>}</div>{txns.map(t=>(<div key={t.id} style={{background:"#13131a",border:"1px solid rgba(255,255,255,0.05)",borderRadius:12,padding:"9px 11px",marginBottom:6,display:"flex",alignItems:"center",gap:10}}><div style={{width:36,height:36,borderRadius:10,flexShrink:0,background:(ALL_COLORS[t.category]||"#666")+"22",display:"flex",alignItems:"center",justifyContent:"center",fontSize:18}}>{t.emoji}</div><div style={{flex:1,minWidth:0}}><div style={{color:"#dde1e7",fontWeight:600,fontSize:13,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{t.description}</div><div style={{color:"#3a3a4a",fontSize:11}}>{t.category} · {fmtT(t.date)}</div></div><div style={{color:t.type==="income"?"#34d399":"#f87171",fontWeight:700,fontSize:14,flexShrink:0}}>{t.type==="income"?"+":"-"}{fmt(t.amount)}</div></div>))}</div>);})}</div>)}
 
-        {/* Expenses Log Tab */}
-        {tab === "expenses" && (
-          <div style={{ flex: 1, overflowY: "auto", padding: "16px", background: "#0d1117" }}>
-            {expenses.length === 0 ? (
-              <div style={{ textAlign: "center", color: "#444", marginTop: 60, fontSize: 14 }}>
-                <div style={{ fontSize: 48, marginBottom: 12 }}>📭</div>
-                No expenses yet.<br />Start chatting to log them!
-              </div>
-            ) : (
-              <>
-                <div style={{
-                  background: "linear-gradient(135deg, #16a34a22, #15803d11)",
-                  border: "1px solid #22c55e33",
-                  borderRadius: 14, padding: "14px 16px",
-                  marginBottom: 16, display: "flex", justifyContent: "space-between"
-                }}>
-                  <div>
-                    <div style={{ color: "#94a3b8", fontSize: 11, marginBottom: 2 }}>TODAY</div>
-                    <div style={{ color: "#22c55e", fontWeight: 700, fontSize: 20 }}>{formatCurrency(todayTotal)}</div>
-                  </div>
-                  <div style={{ textAlign: "right" }}>
-                    <div style={{ color: "#94a3b8", fontSize: 11, marginBottom: 2 }}>ALL TIME</div>
-                    <div style={{ color: "#fff", fontWeight: 700, fontSize: 20 }}>{formatCurrency(totalSpent)}</div>
-                  </div>
-                </div>
-                {[...expenses].reverse().map(exp => (
-                  <div key={exp.id} style={{
-                    background: "#1e2530",
-                    borderRadius: 14, padding: "12px 14px",
-                    marginBottom: 8, display: "flex",
-                    alignItems: "center", gap: 12
-                  }}>
-                    <div style={{
-                      width: 42, height: 42, borderRadius: 12,
-                      background: (CAT_COLORS[exp.category] || "#666") + "22",
-                      display: "flex", alignItems: "center",
-                      justifyContent: "center", fontSize: 20, flexShrink: 0
-                    }}>{exp.emoji}</div>
-                    <div style={{ flex: 1 }}>
-                      <div style={{ color: "#e2e8f0", fontWeight: 600, fontSize: 14 }}>
-                        {exp.description}
-                      </div>
-                      <div style={{ color: "#64748b", fontSize: 11 }}>
-                        {exp.category} • {exp.date.toLocaleDateString()}
-                      </div>
-                    </div>
-                    <div style={{
-                      color: CAT_COLORS[exp.category] || "#94a3b8",
-                      fontWeight: 700, fontSize: 15
-                    }}>{formatCurrency(exp.amount)}</div>
-                  </div>
-                ))}
-              </>
-            )}
-          </div>
-        )}
+    {tab==="calendar"&&(<div style={{flex:1,overflowY:"auto",padding:12,background:"#0b0b0f"}}><div style={{display:"flex",alignItems:"center",marginBottom:10}}><button onClick={()=>setCalMonth(p=>{const d=new Date(p.y,p.m-1,1);return{y:d.getFullYear(),m:d.getMonth()};})} style={{background:"#161620",border:"1px solid rgba(255,255,255,0.07)",borderRadius:9,width:32,height:32,color:"#666",cursor:"pointer",fontSize:18,display:"flex",alignItems:"center",justifyContent:"center"}}>‹</button><div style={{flex:1,textAlign:"center",color:"#c7d2fe",fontWeight:700,fontSize:15}}>{FMONTHS[calMonth.m]} {calMonth.y}</div><button onClick={()=>setCalMonth(p=>{const d=new Date(p.y,p.m+1,1);return{y:d.getFullYear(),m:d.getMonth()};})} style={{background:"#161620",border:"1px solid rgba(255,255,255,0.07)",borderRadius:9,width:32,height:32,color:"#666",cursor:"pointer",fontSize:18,display:"flex",alignItems:"center",justifyContent:"center"}}>›</button></div><div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",marginBottom:4}}>{DAYS.map((d,i)=><div key={i} style={{textAlign:"center",color:"#2d2d3a",fontSize:11,fontWeight:600,padding:"2px 0"}}>{d}</div>)}</div><div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:3}}>{Array(getFD(calMonth.y,calMonth.m)).fill(null).map((_,i)=><div key={"e"+i}/>)}{Array(getDIM(calMonth.y,calMonth.m)).fill(null).map((_,i)=>{const d=i+1,k=dKey(calMonth.y,calMonth.m,d),dt=txnsOnDay(calMonth.y,calMonth.m,d);const dI=dt.filter(t=>t.type==="income").reduce((a,t)=>a+t.amount,0);const dE=dt.filter(t=>t.type==="expense").reduce((a,t)=>a+t.amount,0);const isT=new Date().getDate()===d&&new Date().getMonth()===calMonth.m&&new Date().getFullYear()===calMonth.y;const iS=calSelected===k;return(<div key={d} onClick={()=>setCalSelected(iS?null:k)} style={{borderRadius:9,padding:"4px 3px",minHeight:44,cursor:dt.length?"pointer":"default",background:iS?"rgba(99,102,241,0.2)":isT?"rgba(99,102,241,0.08)":"#111118",border:iS?"1px solid rgba(99,102,241,0.5)":isT?"1px solid rgba(99,102,241,0.2)":"1px solid rgba(255,255,255,0.04)"}}><div style={{textAlign:"center",color:isT?"#818cf8":dt.length?"#cdd0e3":"#2d2d3a",fontSize:12,fontWeight:isT?700:400,marginBottom:2}}>{d}</div>{dI>0&&<div style={{background:"rgba(16,185,129,0.2)",borderRadius:3,padding:"1px 2px",textAlign:"center",fontSize:8,color:"#34d399",fontWeight:700,marginBottom:1,overflow:"hidden",whiteSpace:"nowrap"}}>+{fmt(dI)}</div>}{dE>0&&<div style={{background:"rgba(239,68,68,0.15)",borderRadius:3,padding:"1px 2px",textAlign:"center",fontSize:8,color:"#f87171",fontWeight:700,overflow:"hidden",whiteSpace:"nowrap"}}>-{fmt(dE)}</div>}</div>);})}</div>{calSelected&&selDayTxns.length>0&&(<div style={{marginTop:14}}><div style={{color:"#444",fontSize:11,fontWeight:700,textTransform:"uppercase",letterSpacing:0.8,marginBottom:8}}>{new Date(calSelected+"T12:00:00").toLocaleDateString("en-IN",{weekday:"long",day:"numeric",month:"long"})}</div>{selDayTxns.map(t=>(<div key={t.id} style={{background:"#13131a",border:"1px solid rgba(255,255,255,0.05)",borderRadius:12,padding:"9px 11px",marginBottom:6,display:"flex",alignItems:"center",gap:10}}><div style={{width:36,height:36,borderRadius:10,flexShrink:0,background:(ALL_COLORS[t.category]||"#666")+"22",display:"flex",alignItems:"center",justifyContent:"center",fontSize:18}}>{t.emoji}</div><div style={{flex:1,minWidth:0}}><div style={{color:"#dde1e7",fontWeight:600,fontSize:13}}>{t.description}</div><div style={{color:"#3a3a4a",fontSize:11}}>{t.category}</div></div><div style={{color:t.type==="income"?"#34d399":"#f87171",fontWeight:700,fontSize:14}}>{t.type==="income"?"+":"-"}{fmt(t.amount)}</div></div>))}</div>)}</div>)}
 
-        {/* Summary Tab */}
-        {tab === "summary" && (
-          <div style={{ flex: 1, overflowY: "auto", padding: "16px", background: "#0d1117" }}>
-            {expenses.length === 0 ? (
-              <div style={{ textAlign: "center", color: "#444", marginTop: 60, fontSize: 14 }}>
-                <div style={{ fontSize: 48, marginBottom: 12 }}>📊</div>
-                No data yet.<br />Log some expenses first!
-              </div>
-            ) : (
-              <>
-                <div style={{
-                  background: "#1e2530", borderRadius: 16,
-                  padding: "16px", marginBottom: 16
-                }}>
-                  <div style={{ color: "#94a3b8", fontSize: 11, marginBottom: 8 }}>TOTAL SPENT</div>
-                  <div style={{ color: "#22c55e", fontWeight: 800, fontSize: 32 }}>
-                    {formatCurrency(totalSpent)}
-                  </div>
-                  <div style={{ color: "#64748b", fontSize: 12, marginTop: 4 }}>
-                    {expenses.length} transactions
-                  </div>
-                </div>
+    {tab==="stats"&&(<div style={{flex:1,overflowY:"auto",padding:12,background:"#0b0b0f"}}>{!transactions.length?<div style={{textAlign:"center",color:"#2a2a2a",marginTop:60}}><div style={{fontSize:44,marginBottom:10}}>📊</div>No data yet.</div>:<><div style={card}><div style={{color:"#3a3a4a",fontSize:10,textTransform:"uppercase",letterSpacing:1,marginBottom:6}}>Net Balance</div><div style={{color:balance>=0?"#818cf8":"#f87171",fontWeight:900,fontSize:30}}>{balance<0?"-":""}{fmt(balance)}</div><div style={{display:"flex",gap:16,marginTop:10}}><div><div style={{color:"#34d399",fontWeight:700,fontSize:14}}>+{fmt(totalIncome)}</div><div style={{color:"#2d4a3e",fontSize:10}}>Total earned</div></div><div><div style={{color:"#f87171",fontWeight:700,fontSize:14}}>-{fmt(totalExpense)}</div><div style={{color:"#4a2020",fontSize:10}}>Total spent</div></div><div><div style={{color:"#818cf8",fontWeight:700,fontSize:14}}>{transactions.length}</div><div style={{color:"#2a2a3a",fontSize:10}}>Transactions</div></div></div></div>{monthly.length>0&&<div style={card}><div style={{color:"#3a3a4a",fontSize:10,textTransform:"uppercase",letterSpacing:1,marginBottom:12}}>Monthly Overview</div><div style={{display:"flex",gap:4,alignItems:"flex-end",height:80}}>{monthly.map((m,i)=>(<div key={i} style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",gap:1}}><div style={{width:"100%",display:"flex",gap:1,alignItems:"flex-end",height:64}}><div style={{flex:1,background:"rgba(16,185,129,0.5)",borderRadius:"3px 3px 0 0",height:(m.inc/maxBar*100)+"%",minHeight:m.inc>0?2:0}}/><div style={{flex:1,background:"rgba(239,68,68,0.5)",borderRadius:"3px 3px 0 0",height:(m.exp/maxBar*100)+"%",minHeight:m.exp>0?2:0}}/></div><div style={{color:"#333",fontSize:8,textAlign:"center"}}>{m.label}</div></div>))}</div></div>}{expCats.length>0&&<div style={card}><div style={{color:"#3a3a4a",fontSize:10,textTransform:"uppercase",letterSpacing:1,marginBottom:10}}>Top Expenses</div>{expCats.map(([cat,amt])=>(<div key={cat} style={{marginBottom:10}}><div style={{display:"flex",justifyContent:"space-between",marginBottom:4}}><span style={{color:"#9ca3af",fontSize:12}}>{cat}</span><span style={{color:"#f87171",fontWeight:600,fontSize:12}}>{fmt(amt)}</span></div><div style={{height:4,background:"#1e1e28",borderRadius:2}}><div style={{height:"100%",width:(amt/expCats[0][1]*100)+"%",background:EXP_COLORS[cat]||"#f87171",borderRadius:2}}/></div></div>))}</div>}{incCats.length>0&&<div style={card}><div style={{color:"#3a3a4a",fontSize:10,textTransform:"uppercase",letterSpacing:1,marginBottom:10}}>Income Sources</div>{incCats.map(([cat,amt])=>(<div key={cat} style={{marginBottom:10}}><div style={{display:"flex",justifyContent:"space-between",marginBottom:4}}><span style={{color:"#9ca3af",fontSize:12}}>{cat}</span><span style={{color:"#34d399",fontWeight:600,fontSize:12}}>{fmt(amt)}</span></div><div style={{height:4,background:"#1e1e28",borderRadius:2}}><div style={{height:"100%",width:(amt/incCats[0][1]*100)+"%",background:INC_COLORS[cat]||"#34d399",borderRadius:2}}/></div></div>))}</div>}</></div>)}
 
-                <div style={{ color: "#94a3b8", fontSize: 11, marginBottom: 10, fontWeight: 600 }}>
-                  BY CATEGORY
-                </div>
-                {Object.entries(byCategory).sort((a, b) => b[1] - a[1]).map(([cat, amt]) => {
-                  const pct = Math.round((amt / totalSpent) * 100);
-                  return (
-                    <div key={cat} style={{ marginBottom: 12 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 5 }}>
-                        <div style={{ color: "#e2e8f0", fontSize: 13 }}>
-                          {CATEGORIES[cat]} {cat}
-                        </div>
-                        <div style={{ color: "#e2e8f0", fontWeight: 600, fontSize: 13 }}>
-                          {formatCurrency(amt)} <span style={{ color: "#64748b", fontWeight: 400 }}>({pct}%)</span>
-                        </div>
-                      </div>
-                      <div style={{
-                        height: 6, background: "#2d3748",
-                        borderRadius: 3, overflow: "hidden"
-                      }}>
-                        <div style={{
-                          height: "100%",
-                          width: `${pct}%`,
-                          background: CAT_COLORS[cat] || "#22c55e",
-                          borderRadius: 3,
-                          transition: "width 0.6s ease"
-                        }} />
-                      </div>
-                    </div>
-                  );
-                })}
-              </>
-            )}
-          </div>
-        )}
-      </div>
+    {tab==="review"&&scanResult&&(<div style={{flex:1,overflowY:"auto",padding:12,background:"#0b0b0f"}}><div style={{background:"rgba(99,102,241,0.08)",border:"1px solid rgba(99,102,241,0.2)",borderRadius:14,padding:"12px 14px",marginBottom:12}}><div style={{color:"#a5b4fc",fontWeight:700,fontSize:14,marginBottom:4}}>🔍 {scanResult.transactions.length} transactions found</div><div style={{color:"#555",fontSize:12}}>{scanResult.summary}</div></div>{scanResult.transactions.map((t,i)=>(<div key={i} style={{background:"#13131a",border:"1px solid rgba(255,255,255,0.05)",borderRadius:12,padding:"9px 11px",marginBottom:7,display:"flex",alignItems:"center",gap:10}}><div style={{width:36,height:36,borderRadius:10,flexShrink:0,background:(ALL_COLORS[t.category]||"#666")+"22",display:"flex",alignItems:"center",justifyContent:"center",fontSize:18}}>{t.emoji}</div><div style={{flex:1,minWidth:0}}><div style={{color:"#dde1e7",fontWeight:600,fontSize:13}}>{t.description}</div><div style={{color:"#3a3a4a",fontSize:11}}>{t.category}</div></div><div style={{color:t.type==="income"?"#34d399":"#f87171",fontWeight:700,fontSize:14,marginRight:6}}>{t.type==="income"?"+":"-"}{fmt(t.amount)}</div><button onClick={()=>removeItem(i)} style={{background:"rgba(239,68,68,0.1)",border:"1px solid rgba(239,68,68,0.2)",color:"#f87171",borderRadius:8,width:28,height:28,cursor:"pointer",fontSize:13,display:"flex",alignItems:"center",justifyContent:"center"}}>✕</button></div>))}<div style={{display:"flex",gap:8,marginTop:8}}><button onClick={rejectScan} style={{flex:1,padding:"11px 0",borderRadius:12,background:"rgba(239,68,68,0.08)",border:"1px solid rgba(239,68,68,0.18)",color:"#f87171",fontWeight:600,fontSize:13,cursor:"pointer"}}>✕ Discard</button><button onClick={confirmScan} style={{flex:2,padding:"11px 0",borderRadius:12,background:"linear-gradient(135deg,#4338ca,#6366f1)",border:"none",color:"#fff",fontWeight:700,fontSize:13,cursor:"pointer"}}>✓ Record {scanResult.transactions.length} Transactions</button></div></div>)}
 
-      <style>{`
-        @keyframes bounce {
-          0%, 60%, 100% { transform: translateY(0); }
-          30% { transform: translateY(-6px); }
-        }
-        ::-webkit-scrollbar { width: 4px; }
-        ::-webkit-scrollbar-track { background: transparent; }
-        ::-webkit-scrollbar-thumb { background: #333; border-radius: 4px; }
-      `}</style>
-    </div>
-  );
+    {dragOver&&(<div style={{position:"absolute",inset:0,background:"rgba(99,102,241,0.06)",display:"flex",alignItems:"center",justifyContent:"center",pointerEvents:"none",zIndex:20,border:"2px dashed #6366f1",borderRadius:28}}><div style={{background:"rgba(0,0,0,0.85)",borderRadius:16,padding:"16px 24px",textAlign:"center"}}><div style={{fontSize:36,marginBottom:8}}>📂</div><div style={{color:"#a5b4fc",fontSize:16,fontWeight:700}}>Drop to scan</div></div></div>)}
+  </div><style>{`@keyframes pulse{0%,60%,100%{transform:translateY(0);opacity:0.5}30%{transform:translateY(-5px);opacity:1}}::-webkit-scrollbar{width:3px}::-webkit-scrollbar-thumb{background:#1e1e28;border-radius:4px}`}</style></div>);
 }

@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 
-const GEMINI_MODEL = "gemini-1.5-flash";
+const GEMINI_MODEL = "gemini-2.5-flash";
 const LS_KEY = "fl_gemini_key";
 const LS_SCRIPT = "fl_script_url";
 const LS_TXN = "fl_transactions";

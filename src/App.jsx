@@ -133,27 +133,43 @@ async function deleteFromSheet(url, transactionId) {
   const payload = { action: "delete", transactionId: String(transactionId) };
   await fetch(url, { method: "POST", mode: "no-cors", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
 }
+let _workingModel = null;
 
 async function callGemini(apiKey, parts) {
-  const models = ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash", "gemini-1.5-flash-8b"];
-  let lastErr = "";
-  for (const model of models) {
+  if (_workingModel) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${_workingModel}:generateContent?key=${apiKey}`;
+      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ contents: [{ parts }] }) });
+      const data = await res.json();
+      if (!data.error) return data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+      _workingModel = null;
+    } catch (_) { _workingModel = null; }
+  }
+  let preferredModels = ["gemini-2.5-flash-preview-05-20", "gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.0-flash-exp"];
+  try {
+    const listRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
+    const listData = await listRes.json();
+    if (listData.models) {
+      const available = listData.models
+        .filter(m => m.supportedGenerationMethods?.includes("generateContent"))
+        .map(m => m.name.replace("models/", ""))
+        .filter(m => m.includes("2.5") || m.includes("2.0"));
+      available.sort((a, b) => (a.includes("2.5") ? -1 : b.includes("2.5") ? 1 : 0));
+      preferredModels = [...new Set([...available, ...preferredModels])];
+    }
+  } catch (_) {}
+  let lastErr = "No working model found. Please check your API key at aistudio.google.com";
+  for (const model of preferredModels) {
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ contents: [{ parts }] }),
-      });
+      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ contents: [{ parts }] }) });
       const data = await res.json();
       if (data.error) { lastErr = data.error.message; continue; }
-      if (!res.ok) { lastErr = `HTTP ${res.status}`; continue; }
+      _workingModel = model;
       return data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
-    } catch (e) {
-      lastErr = e.message;
-    }
+    } catch (e) { lastErr = e.message; }
   }
-  throw new Error(lastErr || "All Gemini models failed. Check your API key.");
+  throw new Error(lastErr);
 }
 
 function BoldText({ text }) {

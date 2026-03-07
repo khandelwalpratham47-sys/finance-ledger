@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 
-const GEMINI_MODEL = "gemini-2.0-flash";
+const GEMINI_MODEL = "gemini-2.0-flash-lite";
 const LS_KEY = "fl_gemini_key";
 const LS_SCRIPT = "fl_script_url";
 const LS_TXN = "fl_transactions";
@@ -135,19 +135,25 @@ async function deleteFromSheet(url, transactionId) {
 }
 
 async function callGemini(apiKey, parts) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${apiKey}`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ contents: [{ parts }] }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err?.error?.message || `HTTP ${res.status}`);
+  const models = ["gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash", "gemini-1.5-flash-8b"];
+  let lastErr = "";
+  for (const model of models) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ contents: [{ parts }] }),
+      });
+      const data = await res.json();
+      if (data.error) { lastErr = data.error.message; continue; }
+      if (!res.ok) { lastErr = `HTTP ${res.status}`; continue; }
+      return data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+    } catch (e) {
+      lastErr = e.message;
+    }
   }
-  const data = await res.json();
-  if (data.error) throw new Error(data.error.message || "Gemini error");
-  return data.candidates?.[0]?.content?.parts?.[0]?.text || "{}";
+  throw new Error(lastErr || "All Gemini models failed. Check your API key.");
 }
 
 function BoldText({ text }) {

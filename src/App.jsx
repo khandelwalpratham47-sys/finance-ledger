@@ -1,17 +1,29 @@
 import { useState, useRef, useEffect } from "react";
 
-const GEMINI_MODEL = "gemini-2.5-flash";
+const GEMINI_MODEL = "gemini-2.0-flash";
 const LS_KEY = "fl_gemini_key";
 const LS_SCRIPT = "fl_script_url";
 const LS_TXN = "fl_transactions";
 
-const CHAT_SYS = `You are a personal finance ledger assistant. Parse natural language to record INCOME or EXPENSES.
-Respond ONLY with valid JSON, no markdown, no extra text:
-{"reply":"friendly message","action":"add","transaction":{"type":"income","amount":50000,"category":"Salary","description":"monthly salary","emoji":"💼","date":null}}
-action options: add, summary, delete, none
-transaction is null when action is not add
-type must be: income or expense
-date format: YYYY-MM-DD or null for today
+const CHAT_SYS = `You are a personal finance assistant with FULL MEMORY of all transactions.
+Respond ONLY with valid JSON, no markdown, no extra text.
+
+FOR ADDING a transaction:
+{"reply":"friendly message","action":"add","transaction":{"type":"income","amount":50000,"category":"Salary","description":"monthly salary","emoji":"💼","date":null},"deleteId":null}
+
+FOR DELETING a transaction (user says delete/remove/undo/cancel a transaction):
+{"reply":"friendly message describing what you deleted","action":"delete","transaction":null,"deleteId":"EXACT_ID_FROM_LIST"}
+Search the FULL TRANSACTION LIST below for matching description, amount, date, category.
+If multiple matches exist, list them and ask user to clarify.
+If no match found, say so clearly.
+
+FOR SUMMARY or questions:
+{"reply":"answer","action":"none","transaction":null,"deleteId":null}
+
+Rules:
+- type must be: income or expense
+- date: YYYY-MM-DD or null for today
+- deleteId must be the exact numeric id string from the transaction list, or null
 Income categories: Salary 💼, Freelance 💻, Business 🏢, Investment 📈, Gift 🎁, Refund 🔄, Other Income 💰
 Expense categories: Food 🍱, Transport 🚗, Shopping 🛍️, Entertainment 🎬, Health 💊, Bills 💡, Groceries 🛒, Rent 🏠, Education 📚, Other 📦`;
 
@@ -25,27 +37,40 @@ Expense categories: Food 🍱, Transport 🚗, Shopping 🛍️, Entertainment �
 const SCRIPT_CODE = `function doPost(e) {
   try {
     var sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+    var data = JSON.parse(e.postData.contents);
+
+    if (data.action === "delete" && data.transactionId) {
+      var lastRow = sheet.getLastRow();
+      for (var i = 2; i <= lastRow; i++) {
+        var cellVal = sheet.getRange(i, 9).getValue();
+        if (String(cellVal) === String(data.transactionId)) {
+          sheet.deleteRow(i);
+          return ContentService.createTextOutput(JSON.stringify({status:"deleted"})).setMimeType(ContentService.MimeType.JSON);
+        }
+      }
+      return ContentService.createTextOutput(JSON.stringify({status:"not_found"})).setMimeType(ContentService.MimeType.JSON);
+    }
+
     if (sheet.getLastRow() === 0) {
-      sheet.appendRow(["Date","Time","Type","Category","Description","Amount","Emoji","Balance"]);
-      sheet.getRange(1,1,1,8).setBackground("#3d3d66").setFontColor("#ffffff").setFontWeight("bold");
+      sheet.appendRow(["Date","Time","Type","Category","Description","Amount","Emoji","Balance","ID"]);
+      sheet.getRange(1,1,1,9).setBackground("#3d3d66").setFontColor("#ffffff").setFontWeight("bold");
       sheet.setFrozenRows(1);
     }
-    var data = JSON.parse(e.postData.contents);
-    sheet.appendRow([data.date,data.time,data.type,data.category,data.description,data.amount,data.emoji,data.balance]);
+    sheet.appendRow([data.date,data.time,data.type,data.category,data.description,data.amount,data.emoji,data.balance,data.transactionId]);
     var lr = sheet.getLastRow();
-    sheet.getRange(lr,1,1,8).setBackground(data.type==="INCOME" ? "#e8f5e9" : "#ffebee");
+    sheet.getRange(lr,1,1,9).setBackground(data.type==="INCOME" ? "#e8f5e9" : "#ffebee");
     return ContentService.createTextOutput(JSON.stringify({status:"ok"})).setMimeType(ContentService.MimeType.JSON);
   } catch(err) {
     return ContentService.createTextOutput(JSON.stringify({status:"error",message:err.toString()})).setMimeType(ContentService.MimeType.JSON);
   }
 }`;
 
-const EXP_C = {Food:"#f97316",Transport:"#3b82f6",Shopping:"#a855f7",Entertainment:"#ec4899",Health:"#22c55e",Bills:"#eab308",Groceries:"#14b8a6",Rent:"#f43f5e",Education:"#06b6d4",Other:"#94a3b8"};
-const INC_C = {Salary:"#10b981",Freelance:"#6366f1",Business:"#f59e0b",Investment:"#3b82f6",Gift:"#ec4899",Refund:"#14b8a6","Other Income":"#94a3b8"};
+const EXP_C = { Food: "#f97316", Transport: "#3b82f6", Shopping: "#a855f7", Entertainment: "#ec4899", Health: "#22c55e", Bills: "#eab308", Groceries: "#14b8a6", Rent: "#f43f5e", Education: "#06b6d4", Other: "#94a3b8" };
+const INC_C = { Salary: "#10b981", Freelance: "#6366f1", Business: "#f59e0b", Investment: "#3b82f6", Gift: "#ec4899", Refund: "#14b8a6", "Other Income": "#94a3b8" };
 const ALL_C = Object.assign({}, EXP_C, INC_C);
-const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-const FMONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
-const DAYS = ["S","M","T","W","T","F","S"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const FMONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const DAYS = ["S", "M", "T", "W", "T", "F", "S"];
 
 const fmt = (n) => "₹" + Math.abs(Number(n) || 0).toLocaleString("en-IN");
 const fmtT = (d) => d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -71,13 +96,8 @@ function parseJSON(raw) {
   }
 }
 
-function lsGet(key) {
-  try { return localStorage.getItem(key) || ""; } catch { return ""; }
-}
-
-function lsSet(key, val) {
-  try { localStorage.setItem(key, val); } catch {}
-}
+function lsGet(key) { try { return localStorage.getItem(key) || ""; } catch { return ""; } }
+function lsSet(key, val) { try { localStorage.setItem(key, val); } catch {} }
 
 function loadTxns() {
   try {
@@ -95,6 +115,7 @@ function saveTxns(txns) {
 
 async function sendToSheet(url, txn, balance) {
   const payload = {
+    action: "add",
     date: txn.date.toLocaleDateString("en-IN", { day: "2-digit", month: "2-digit", year: "numeric" }),
     time: fmtT(txn.date),
     type: txn.type.toUpperCase(),
@@ -103,7 +124,13 @@ async function sendToSheet(url, txn, balance) {
     amount: txn.type === "income" ? txn.amount : -txn.amount,
     emoji: txn.emoji,
     balance,
+    transactionId: String(txn.id),
   };
+  await fetch(url, { method: "POST", mode: "no-cors", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+}
+
+async function deleteFromSheet(url, transactionId) {
+  const payload = { action: "delete", transactionId: String(transactionId) };
   await fetch(url, { method: "POST", mode: "no-cors", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
 }
 
@@ -116,7 +143,7 @@ async function callGemini(apiKey, parts) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err?.error?.message || `HTTP ${res.status} — check your API key`);
+    throw new Error(err?.error?.message || `HTTP ${res.status}`);
   }
   const data = await res.json();
   if (data.error) throw new Error(data.error.message || "Gemini error");
@@ -145,7 +172,7 @@ export default function App() {
   const [copied, setCopied] = useState(false);
   const [messages, setMessages] = useState([{
     id: 1, from: "bot", time: new Date(),
-    text: "👋 Welcome to *Finance Ledger*!\n\n💬 Type to log expenses or income\n📷 Upload payment screenshots\n📄 Upload bank PDFs"
+    text: "👋 Welcome to *Finance Ledger*!\n\n💬 Type to log income or expenses\n🗑️ Say *delete coffee 200 on 6 March* to remove any entry\n📷 Upload screenshots or bank PDFs"
   }]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
@@ -208,25 +235,62 @@ export default function App() {
     return mapped;
   }
 
+  function deleteTxnById(id) {
+    setTransactions((prev) => prev.filter((t) => String(t.id) !== String(id)));
+    if (scriptUrl && scriptUrl !== "skip") {
+      setSheetMsg("🗑️ Deleting from Sheets...");
+      deleteFromSheet(scriptUrl, id)
+        .then(() => setSheetMsg("✅ Deleted from Sheets!"))
+        .catch(() => setSheetMsg("⚠️ Sheet delete failed"))
+        .finally(() => setTimeout(() => setSheetMsg(""), 3000));
+    }
+  }
+
   async function sendChat() {
     const text = input.trim();
     if (!text || loading) return;
     setInput("");
     setMessages((p) => [...p, { id: Date.now(), from: "user", time: new Date(), text }]);
     setLoading(true);
-    const recent = transactions.slice(-8).map((t) => `[${t.type}] ${t.emoji} ${t.description} ${fmt(t.amount)}`).join("\n");
+
+    // Full memory — send ALL transactions to Gemini
+    const txnMemory = transactions.map((t) => ({
+      id: String(t.id),
+      type: t.type,
+      amount: t.amount,
+      category: t.category,
+      description: t.description,
+      date: t.date.toISOString().split("T")[0],
+    }));
+
     const ctx = transactions.length
-      ? `\n\nLedger: ${transactions.length} txns. Income ${fmt(totalIncome)}, Expenses ${fmt(totalExpense)}, Balance ${fmt(balance)}\nRecent:\n${recent}`
-      : "\n\nLedger empty.";
+      ? `\n\nCURRENT LEDGER — ${transactions.length} transactions | Income: ${fmt(totalIncome)} | Expenses: ${fmt(totalExpense)} | Balance: ${fmt(balance)}\n\nFULL TRANSACTION LIST (use exact "id" value for deleteId):\n${JSON.stringify(txnMemory)}`
+      : "\n\nLedger is currently empty.";
+
     try {
-      const raw = await callGemini(geminiKey, [{ text: CHAT_SYS + ctx + "\n\nUser: " + text }]);
-      const parsed = parseJSON(raw) || { reply: raw, action: "none", transaction: null };
-      if (parsed.action === "add" && parsed.transaction) addTxns([parsed.transaction]);
-      if (parsed.action === "delete") setTransactions((p) => p.slice(0, -1));
+      const raw = await callGemini(geminiKey, [{ text: CHAT_SYS + ctx + "\n\nUser message: " + text }]);
+      const parsed = parseJSON(raw) || { reply: raw, action: "none", transaction: null, deleteId: null };
+
+      let deletedTxn = null;
+
+      if (parsed.action === "add" && parsed.transaction) {
+        addTxns([parsed.transaction]);
+      }
+
+      if (parsed.action === "delete" && parsed.deleteId) {
+        deletedTxn = transactions.find((t) => String(t.id) === String(parsed.deleteId));
+        if (deletedTxn) {
+          deleteTxnById(parsed.deleteId);
+        }
+      }
+
       setMessages((p) => [...p, {
-        id: Date.now() + 1, from: "bot", time: new Date(),
+        id: Date.now() + 1,
+        from: "bot",
+        time: new Date(),
         text: parsed.reply || "Got it!",
         transaction: parsed.action === "add" ? parsed.transaction : null,
+        deletedTxn,
       }]);
     } catch (e) {
       setMessages((p) => [...p, { id: Date.now() + 1, from: "bot", time: new Date(), text: "⚠️ " + e.message }]);
@@ -380,9 +444,9 @@ export default function App() {
           {[
             ["1", "Create a Google Sheet", "sheets.google.com → click +"],
             ["2", "Open Apps Script", "Extensions → Apps Script"],
-            ["3", "Paste the code", "Copy code below → paste → Save (Ctrl+S)"],
-            ["4", "Deploy", "Deploy → New deployment → Web App → Anyone → Deploy → copy URL"],
-            ["5", "Paste URL below", "Paste the Web App URL and click Save"],
+            ["3", "Paste the code below", "Delete existing code → paste → Save (Ctrl+S)"],
+            ["4", "Deploy as Web App", "Deploy → New deployment → Web App → Anyone → Deploy"],
+            ["5", "Paste the URL below", "Copy the Web App URL and paste it here"],
           ].map(([n, t, d]) => (
             <div key={n} style={{ display: "flex", gap: 10, marginBottom: 10 }}>
               <div style={{ width: 22, height: 22, borderRadius: "50%", background: "rgba(99,102,241,0.3)", color: "#a5b4fc", fontSize: 11, fontWeight: 700, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>{n}</div>
@@ -410,7 +474,7 @@ export default function App() {
         <button onClick={saveUrl} style={{ width: "100%", padding: "13px 0", borderRadius: 14, background: "linear-gradient(135deg,#166534,#16a34a)", border: "none", color: "#fff", fontWeight: 700, fontSize: 14, cursor: "pointer", marginBottom: 10 }}>
           {urlDraft.trim() ? "✅ Save & Start →" : "⏭ Skip (local only)"}
         </button>
-        <div style={{ textAlign: "center", color: "#2a2a2a", fontSize: 11 }}>You can connect Sheets later from ⚙️ Settings</div>
+        <div style={{ textAlign: "center", color: "#2a2a2a", fontSize: 11 }}>You can connect Sheets later via ⚙️ Settings</div>
       </div>
     </div>
   );
@@ -469,6 +533,8 @@ export default function App() {
                   {msg.from === "bot" && <div style={{ width: 26, height: 26, borderRadius: "50%", background: "rgba(99,102,241,0.2)", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 12, flexShrink: 0 }}>⚖️</div>}
                   <div style={{ maxWidth: "76%", background: msg.from === "user" ? "linear-gradient(135deg,#4338ca,#6366f1)" : "#14141c", borderRadius: msg.from === "user" ? "16px 16px 4px 16px" : "4px 16px 16px 16px", padding: "9px 12px", border: msg.from === "bot" ? "1px solid rgba(255,255,255,0.06)" : "none" }}>
                     {msg.isFile && <div style={{ background: "rgba(255,255,255,0.05)", borderRadius: 8, padding: "5px 8px", marginBottom: 6, display: "flex", alignItems: "center", gap: 6 }}><span>{msg.fileType === "pdf" ? "📄" : "🖼️"}</span><span style={{ color: "#555", fontSize: 11 }}>{msg.fileName}</span></div>}
+
+                    {/* Added transaction card */}
                     {msg.transaction && (
                       <div style={{ background: msg.transaction.type === "income" ? "rgba(16,185,129,0.12)" : "rgba(239,68,68,0.1)", border: "1px solid " + (msg.transaction.type === "income" ? "rgba(16,185,129,0.25)" : "rgba(239,68,68,0.2)"), borderRadius: 10, padding: "7px 10px", marginBottom: 7, display: "flex", alignItems: "center", gap: 10 }}>
                         <span style={{ fontSize: 20 }}>{msg.transaction.emoji}</span>
@@ -478,6 +544,18 @@ export default function App() {
                         </div>
                       </div>
                     )}
+
+                    {/* Deleted transaction card */}
+                    {msg.deletedTxn && (
+                      <div style={{ background: "rgba(239,68,68,0.08)", border: "1px solid rgba(239,68,68,0.2)", borderRadius: 10, padding: "7px 10px", marginBottom: 7, display: "flex", alignItems: "center", gap: 10 }}>
+                        <span style={{ fontSize: 18 }}>🗑️</span>
+                        <div>
+                          <div style={{ color: "#f87171", fontWeight: 700, fontSize: 13, textDecoration: "line-through" }}>{msg.deletedTxn.emoji} {msg.deletedTxn.description} — {fmt(msg.deletedTxn.amount)}</div>
+                          <div style={{ color: "rgba(255,255,255,0.3)", fontSize: 11 }}>Deleted · {msg.deletedTxn.category}</div>
+                        </div>
+                      </div>
+                    )}
+
                     <div style={{ color: msg.from === "user" ? "#c7d2fe" : "#9ca3af", fontSize: 13.5, lineHeight: 1.55, whiteSpace: "pre-wrap" }}><BoldText text={msg.text} /></div>
                     {msg.hasScanAction && <button onClick={() => setTab("review")} style={{ marginTop: 7, background: "rgba(99,102,241,0.15)", border: "1px solid rgba(99,102,241,0.3)", borderRadius: 9, padding: "4px 11px", color: "#a5b4fc", fontSize: 12, fontWeight: 600, cursor: "pointer" }}>→ Review</button>}
                     <div style={{ color: "rgba(255,255,255,0.2)", fontSize: 10, textAlign: "right", marginTop: 3 }}>{fmtT(msg.time)}</div>
@@ -494,6 +572,7 @@ export default function App() {
               )}
               <div ref={bottomRef} />
             </div>
+
             <div style={{ background: "#09090d", borderTop: "1px solid rgba(255,255,255,0.04)", padding: "6px 12px", display: "flex", gap: 6, alignItems: "center" }}>
               <input ref={fileRef} type="file" accept="image/*" style={{ display: "none" }} onChange={handleFile} />
               <input ref={pdfRef} type="file" accept=".pdf,application/pdf" style={{ display: "none" }} onChange={handleFile} />
@@ -501,10 +580,11 @@ export default function App() {
               <button onClick={() => pdfRef.current?.click()} style={{ display: "flex", alignItems: "center", gap: 4, background: "rgba(168,85,247,0.1)", border: "1px solid rgba(168,85,247,0.2)", borderRadius: 9, padding: "5px 9px", color: "#c084fc", fontSize: 11, fontWeight: 600, cursor: "pointer" }}>📄 Bank PDF</button>
               {scriptUrl && scriptUrl !== "skip" && <span style={{ color: "#22c55e", fontSize: 10, marginLeft: "auto" }}>📊 Sheets on</span>}
             </div>
+
             <div style={{ padding: "8px 12px 10px", background: "#0c0c10", borderTop: "1px solid rgba(255,255,255,0.05)", display: "flex", gap: 8, alignItems: "flex-end" }}>
               <textarea value={input} onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); } }}
-                placeholder='"salary 50000" or "lunch 250"...' rows={1}
+                placeholder='"salary 50000" · "delete coffee 200 on 6 march"' rows={1}
                 style={{ flex: 1, background: "#161620", border: "1px solid rgba(255,255,255,0.07)", borderRadius: 18, padding: "9px 14px", color: "#e2e8f0", fontSize: 13.5, resize: "none", fontFamily: "inherit", lineHeight: 1.4, maxHeight: 70, overflowY: "auto", outline: "none" }} />
               <button onClick={sendChat} disabled={!input.trim() || loading}
                 style={{ width: 40, height: 40, borderRadius: "50%", background: input.trim() && !loading ? "linear-gradient(135deg,#4338ca,#6366f1)" : "#161620", border: "none", cursor: input.trim() && !loading ? "pointer" : "default", color: "#fff", fontSize: 17, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>➤</button>
@@ -549,6 +629,12 @@ export default function App() {
                           <div style={{ color: "#3a3a4a", fontSize: 11 }}>{t.category} · {fmtT(t.date)}</div>
                         </div>
                         <div style={{ color: t.type === "income" ? "#34d399" : "#f87171", fontWeight: 700, fontSize: 14, flexShrink: 0 }}>{t.type === "income" ? "+" : "-"}{fmt(t.amount)}</div>
+                        {/* Delete button */}
+                        <button onClick={() => {
+                          if (window.confirm(`Delete "${t.description}" (${fmt(t.amount)})?`)) {
+                            deleteTxnById(t.id);
+                          }
+                        }} style={{ background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.15)", color: "#f87171", borderRadius: 8, width: 28, height: 28, cursor: "pointer", fontSize: 13, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>🗑️</button>
                       </div>
                     ))}
                   </div>
@@ -603,6 +689,8 @@ export default function App() {
                       <div style={{ color: "#3a3a4a", fontSize: 11 }}>{t.category}</div>
                     </div>
                     <div style={{ color: t.type === "income" ? "#34d399" : "#f87171", fontWeight: 700, fontSize: 14 }}>{t.type === "income" ? "+" : "-"}{fmt(t.amount)}</div>
+                    <button onClick={() => { if (window.confirm(`Delete "${t.description}"?`)) deleteTxnById(t.id); }}
+                      style={{ background: "rgba(239,68,68,0.1)", border: "1px solid rgba(239,68,68,0.15)", color: "#f87171", borderRadius: 8, width: 28, height: 28, cursor: "pointer", fontSize: 13, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>🗑️</button>
                   </div>
                 ))}
               </div>
